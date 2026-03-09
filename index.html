@@ -11,23 +11,21 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body, #root { height: 100%; background: #0c0c0c; }
-    body { overscroll-behavior: none; }
+    body { overscroll-behavior: none; -webkit-overflow-scrolling: touch; }
     input[type=number]::-webkit-inner-spin-button,
     input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   </style>
 </head>
 <body>
   <div id="root"></div>
-
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
-
   <script type="text/babel">
     const { useState, useEffect, useCallback, useRef } = React;
 
 
-const STORAGE_KEY = "tab-v2-data"; // keep same key so data persists from v2
+const STORAGE_KEY = "tab-v5-data";
 
 const defaultData = { users: [], expenses: [], groups: [] };
 
@@ -72,7 +70,91 @@ function minimizeTransactions(userIds, net) {
   return txns;
 }
 
-const fmt = n => new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(n);
+// ─── Optimizer ────────────────────────────────────────────────────────────────
+// Given per-person subtotals (tiles) and existing net balances,
+// find the assignment of tiles→people that maximally moves existing
+// pairwise balances toward zero.
+// Returns: { [tileOwnerId]: assignedToId }
+function optimizeAssignment(present, personTotals, net) {
+  // Each "tile" is one person's subtotal. We assign each tile to exactly
+  // one person at the table — that person will be responsible for paying it.
+  // Score = sum over all pairs of: how much does their balance move toward 0?
+  // We brute-force since groups are small (≤8 people in practice).
+
+  const score = assignment => {
+    // Simulate what the net looks like after payer covers these assignments
+    // assignment: { tileOwner: coveredBy }
+    // When coveredBy pays for tileOwner: tileOwner owes coveredBy that amount
+    // (unless they're the same person)
+    let delta = 0;
+    Object.entries(assignment).forEach(([ownerId, coveredById]) => {
+      if (ownerId === coveredById) return;
+      const amount = personTotals[ownerId] || 0;
+      if (amount <= 0) return;
+      // current debt from ownerId to coveredById
+      const current = net[ownerId]?.[coveredById] || 0;
+      // after: ownerId owes coveredById `amount` more
+      const after = current + amount;
+      // score: positive if this moves current toward 0, negative if it worsens
+      // if current > 0 (ownerId already owes coveredById), covering makes it worse
+      // if current < 0 (coveredById already owes ownerId), covering reduces that debt
+      delta += Math.abs(current) - Math.abs(after); // positive = improvement
+    });
+    return delta;
+  };
+
+  // Generate all permutations of present assigned to tiles
+  // tiles = present (each person has exactly one tile, even if $0)
+  // For small N: brute force all assignments
+  const tiles = [...present];
+  const assignees = [...present];
+
+  let bestScore = -Infinity;
+  let bestAssignment = {};
+
+  // Initialize default: each person covers their own tile
+  tiles.forEach(id => { bestAssignment[id] = id; });
+  bestScore = score(bestAssignment);
+
+  // Try all permutations (n! — safe up to 8 people = 40320 iterations)
+  const permute = (arr, current = []) => {
+    if (current.length === tiles.length) {
+      const assignment = {};
+      tiles.forEach((id, i) => { assignment[id] = current[i]; });
+      const s = score(assignment);
+      if (s > bestScore) { bestScore = s; bestAssignment = { ...assignment }; }
+      return;
+    }
+    const remaining = arr.filter((_, i) => !current.map((_, j) => j).includes(
+      arr.indexOf(arr.find((x, xi) => !current.includes(x) || arr.slice(0, xi).filter(v => v === x).length < current.filter(v => v === x).length))
+    ));
+    // Simpler: iterate positions
+    for (let i = 0; i < arr.length; i++) {
+      permute(arr, [...current, arr[i]]);
+    }
+  };
+
+  // Actually: for correctness use a proper permutation generator
+  const used = new Array(assignees.length).fill(false);
+  const permuteCorrect = (current) => {
+    if (current.length === tiles.length) {
+      const assignment = {};
+      tiles.forEach((id, i) => { assignment[id] = current[i]; });
+      const s = score(assignment);
+      if (s > bestScore) { bestScore = s; bestAssignment = { ...assignment }; }
+      return;
+    }
+    for (let i = 0; i < assignees.length; i++) {
+      if (used[i]) continue;
+      used[i] = true;
+      permuteCorrect([...current, assignees[i]]);
+      used[i] = false;
+    }
+  };
+  permuteCorrect([]);
+
+  return bestAssignment;
+}
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 // ─── App ──────────────────────────────────────────────────────────────────────
@@ -358,31 +440,82 @@ function BillCalculator({ present, me, getName, fmt, onDone, onBack }) {
 // ─── Outing ───────────────────────────────────────────────────────────────────
 function OutingView({ me, data, net, fmt, addExpense, setView, addNewUser, saveGroup }) {
   const [present, setPresent] = useState([me]);
-  const [step, setStep] = useState("who"); // who | bill | pay
+  const [step, setStep] = useState("who"); // who | bill | assign | pay
   const [payer, setPayer] = useState(null);
   const [personTotals, setPersonTotals] = useState(null);
   const [billTotal, setBillTotal] = useState(0);
   const [savingGroup, setSavingGroup] = useState(false);
   const [groupName, setGroupName] = useState("");
+  // tip
+  const [tipPct, setTipPct] = useState(null);
+  const [tipCustom, setTipCustom] = useState("");
+  // seat grouping
+  const [seatGroups, setSeatGroups] = useState([]);
+  const [editingSeat, setEditingSeat] = useState(null);
+  // assign step: { [tileOwnerId]: assignedToId }
+  const [assignment, setAssignment] = useState({});
 
   const getName = id => data.users.find(u => u.id === id)?.name || id;
   const toggle  = id => setPresent(p => p.includes(id) ? (p.length > 1 ? p.filter(x => x !== id) : p) : [...p, id]);
   const scores  = suggestPayer(present, net);
 
+  // Effective tip amount
+  const tipAmount = (() => {
+    if (tipPct === "custom") return parseFloat(tipCustom) || 0;
+    if (tipPct !== null) return (assignedTotals ? Object.values(assignedTotals).reduce((s,v)=>s+v,0) : billTotal) * tipPct;
+    return 0;
+  })();
+  const grandTotal = (assignedTotals ? Object.values(assignedTotals).reduce((s,v)=>s+v,0) : billTotal) + tipAmount;
+
   const handleBillDone = (totals, total) => {
     setPersonTotals(totals);
     setBillTotal(total);
-    setPayer(scores[0]?.id || null);
-    setStep("pay");
+    // Run optimizer to get default assignment
+    const optimized = optimizeAssignment(present, totals, net);
+    setAssignment(optimized);
+    setStep("assign");
   };
 
+  // Compute effective totals from assignment: sum all tiles assigned to each person
+  const assignedTotals = personTotals ? (() => {
+    const result = {};
+    present.forEach(id => result[id] = 0);
+    Object.entries(assignment).forEach(([tileOwner, coveredBy]) => {
+      result[coveredBy] = (result[coveredBy] || 0) + (personTotals[tileOwner] || 0);
+    });
+    return result;
+  })() : null;
+
   const doAdd = () => {
-    if (!payer || !personTotals) return;
-    const splits = Object.entries(personTotals)
+    if (!payer || !assignedTotals) return;
+    // Apply tip proportionally to assigned totals
+    const total = Object.values(assignedTotals).reduce((s, v) => s + v, 0);
+    const withTip = {};
+    present.forEach(id => {
+      const base = assignedTotals[id] || 0;
+      const share = total > 0 ? base / total : 0;
+      withTip[id] = base + tipAmount * share;
+    });
+    const splits = Object.entries(withTip)
       .filter(([id]) => id !== payer)
       .map(([userId, amount]) => ({ userId, amount }));
-    addExpense({ id: uid(), paidBy: payer, total: billTotal, splits, date: new Date().toISOString() });
-    setStep("who"); setPersonTotals(null);
+    addExpense({ id: uid(), paidBy: payer, total: grandTotal, splits, date: new Date().toISOString() });
+    setStep("who"); setPersonTotals(null); setTipPct(null); setTipCustom(""); setSeatGroups([]); setAssignment({});
+  };
+
+  // Seat group helpers
+  const addSeatGroup = () => {
+    setSeatGroups(sg => [...sg, { id: uid(), name: "", memberIds: [] }]);
+  };
+  const updateSeatGroup = (id, patch) => setSeatGroups(sg => sg.map(g => g.id === id ? { ...g, ...patch } : g));
+  const removeSeatGroup = id => setSeatGroups(sg => sg.filter(g => g.id !== id));
+  const toggleSeatMember = (groupId, userId) => {
+    setSeatGroups(sg => sg.map(g => {
+      if (g.id !== groupId) return g;
+      const has = g.memberIds.includes(userId);
+      // remove from other groups first
+      return { ...g, memberIds: has ? g.memberIds.filter(x => x !== userId) : [...g.memberIds, userId] };
+    }));
   };
 
   const groups = data.groups || [];
@@ -457,59 +590,222 @@ function OutingView({ me, data, net, fmt, addExpense, setView, addNewUser, saveG
     />
   );
 
-  if (step === "pay") return (
-    <div style={S.section}>
-      <div style={S.group}>
-        <div style={S.groupLabel}>per person</div>
-        {present.map(id => (
-          <div key={id} style={S.splitRow}>
-            <div style={S.splitName}>{getName(id)}</div>
-            <div style={{ fontSize: 15, fontWeight: 600, color: (personTotals[id] || 0) > 0 ? "#f0ede6" : "#555" }}>
-              {(personTotals[id] || 0) > 0 ? fmt(personTotals[id]) : "—"}
-            </div>
-          </div>
-        ))}
-        <div style={{ ...S.splitRow, borderBottom: "none" }}>
-          <div style={{ fontSize: 11, color: "#444", letterSpacing: "0.1em" }}>TOTAL</div>
-          <div style={{ fontSize: 15, fontWeight: 700, color: "#f0ede6" }}>{fmt(billTotal)}</div>
-        </div>
-      </div>
+  if (step === "assign") {
+    const allAssigned = present.every(id => Object.values(assignment).includes(id) || true); // always true — every tile must have an assignee
+    const everyTileAssigned = present.every(id => assignment[id] !== undefined);
 
-      <div style={S.group}>
-        <div style={S.groupLabel}>who's paying? <span style={{ color: "#555", fontSize: 10, letterSpacing: 0, textTransform: "none" }}>(suggested based on history)</span></div>
-        {scores.map((s, i) => {
-          const isTop = i === 0;
-          const netAfter = present.filter(o => o !== s.id).reduce((sum, o) => sum + (net[s.id]?.[o] || 0), 0) - (billTotal - (personTotals[s.id] || 0));
-          return (
-            <button key={s.id}
-              style={{ ...S.suggRow, ...(payer === s.id ? S.suggRowTop : {}), cursor: "pointer", width: "100%", textAlign: "left" }}
-              onClick={() => setPayer(s.id)}>
-              <div>
-                <div style={{ ...S.rowName, ...(payer === s.id ? { color: "#f0ede6" } : {}) }}>
-                  {getName(s.id)}{isTop && payer !== s.id ? " ← suggested" : ""}
+    // Compute net-after for each person given current assignment
+    const netAfterAssign = (personId) => {
+      // How much does personId end up responsible for tonight?
+      const covered = Object.entries(assignment)
+        .filter(([, covBy]) => covBy === personId)
+        .reduce((s, [ownerId]) => s + (personTotals[ownerId] || 0), 0);
+      // Their existing net balance vs all present
+      const existingNet = present.filter(o => o !== personId)
+        .reduce((s, o) => s + (net[personId]?.[o] || 0), 0);
+      // After tonight they'll owe whoever pays: covered amount
+      // Simplified preview: existing net + what they're covering
+      return existingNet;
+    };
+
+    // Per-person assigned total
+    const assignedAmounts = {};
+    present.forEach(id => assignedAmounts[id] = 0);
+    Object.entries(assignment).forEach(([tileOwner, coveredBy]) => {
+      assignedAmounts[coveredBy] = (assignedAmounts[coveredBy] || 0) + (personTotals[tileOwner] || 0);
+    });
+
+    return (
+      <div style={S.section}>
+        <div style={S.group}>
+          <div style={S.groupLabel}>who covers what?</div>
+
+          {/* Tiles — one per person, each assigned to someone */}
+          {present.map(tileOwner => {
+            const tileAmt = personTotals[tileOwner] || 0;
+            const coveredBy = assignment[tileOwner];
+            const isSelf = coveredBy === tileOwner;
+            const isEmpty = tileAmt === 0;
+
+            return (
+              <div key={tileOwner} style={{ ...S.assignBlock, ...(isEmpty ? { opacity: 0.5 } : {}) }}>
+                <div style={S.assignHeader}>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: "#f0ede6" }}>
+                      {getName(tileOwner)}
+                      {isEmpty && <span style={{ fontSize: 11, fontWeight: 400, color: "#777", marginLeft: 8 }}>nothing ordered</span>}
+                    </div>
+                    <div style={{ fontSize: 13, color: isEmpty ? "#555" : "#ccc", marginTop: 2 }}>
+                      {isEmpty ? "—" : fmt(tileAmt)}
+                    </div>
+                  </div>
+                  {coveredBy && coveredBy !== tileOwner && (
+                    <div style={{ fontSize: 11, color: "#777", textAlign: "right" }}>
+                      covered by<br />
+                      <span style={{ color: "#ccc", fontWeight: 600 }}>{getName(coveredBy)}</span>
+                    </div>
+                  )}
                 </div>
-                <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>
-                  their share: {fmt(personTotals[s.id] || 0)}
-                  {" · "}after: <span style={{ color: netAfter > 0.005 ? "#ff6b6b" : netAfter < -0.005 ? "#4ade80" : "#666" }}>
-                    {netAfter > 0.005 ? `owed ${fmt(netAfter)}` : netAfter < -0.005 ? `owes ${fmt(-netAfter)}` : "square"}
-                  </span>
+
+                {/* Chip row: who covers this tile */}
+                <div style={S.chipGrid}>
+                  {present.map(id => (
+                    <button key={id}
+                      style={{ ...S.chip, ...(coveredBy === id ? S.chipActive : {}), padding: "7px 12px", fontSize: 12 }}
+                      onClick={() => setAssignment(a => ({ ...a, [tileOwner]: id }))}>
+                      {getName(id)}
+                    </button>
+                  ))}
                 </div>
               </div>
-              {payer === s.id && <div style={S.suggBadge}>✓</div>}
-            </button>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
 
-      <div style={{ display: "flex", gap: 10, width: "100%", boxSizing: "border-box" }}>
-        <button style={{ ...S.addBtn, background: "transparent", border: "1px solid #252525", color: "#888", flex: "0 0 auto", padding: "14px 20px" }}
-          onClick={() => setStep("bill")}>←</button>
-        <button style={{ ...S.addBtn, flex: 1, minWidth: 0, ...(!payer ? S.addBtnOff : {}) }} disabled={!payer} onClick={doAdd}>
-          log it
-        </button>
+        {/* Summary: each person's total responsibility tonight */}
+        <div style={S.group}>
+          <div style={S.groupLabel}>tonight's responsibility</div>
+          {present.map(id => {
+            const amt = assignedAmounts[id] || 0;
+            // Debt delta: simulate net after someone pays for all their assigned tiles
+            // If paying for others: those others will owe them → their balance improves
+            const debtDelta = Object.entries(assignment)
+              .filter(([tileOwner, covBy]) => covBy === id && tileOwner !== id)
+              .reduce((s, [tileOwner]) => {
+                const tileAmt = personTotals[tileOwner] || 0;
+                const current = net[tileOwner]?.[id] || 0; // tileOwner owes id (positive = tileOwner owes id)
+                const after = current + tileAmt;
+                return s + (Math.abs(current) - Math.abs(after)); // positive = debt worsens for tileOwner→id
+              }, 0);
+
+            return (
+              <div key={id} style={S.splitRow}>
+                <div style={S.splitName}>{getName(id)}</div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 15, fontWeight: 600, color: amt > 0 ? "#f0ede6" : "#555" }}>
+                    {amt > 0 ? fmt(amt) : "—"}
+                  </div>
+                  {amt > 0 && (
+                    <div style={{ fontSize: 11, color: debtDelta < -0.005 ? "#4ade80" : debtDelta > 0.005 ? "#ff6b6b" : "#777", marginTop: 1 }}>
+                      {debtDelta < -0.005 ? `reduces debt` : debtDelta > 0.005 ? `adds debt` : "no change"}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div style={{ display: "flex", gap: 10, width: "100%", boxSizing: "border-box" }}>
+          <button style={{ ...S.addBtn, background: "transparent", border: "1px solid #252525", color: "#888", flex: "0 0 auto", padding: "14px 20px" }}
+            onClick={() => setStep("bill")}>←</button>
+          <button style={{ ...S.addBtn, flex: 1, minWidth: 0 }}
+            onClick={() => { setPayer(scores[0]?.id || null); setStep("pay"); }}>
+            confirm →
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  }
+
+  if (step === "pay") {
+    const TIP_PRESETS = [0.10, 0.15, 0.20];
+    // Final per-person amounts: assigned total + proportional tip
+    const subTotal = assignedTotals ? Object.values(assignedTotals).reduce((s,v)=>s+v,0) : 0;
+    const finalAmounts = assignedTotals ? (() => {
+      const r = {};
+      present.forEach(id => {
+        const base = assignedTotals[id] || 0;
+        const share = subTotal > 0 ? base / subTotal : 0;
+        r[id] = base + tipAmount * share;
+      });
+      return r;
+    })() : {};
+
+    return (
+      <div style={S.section}>
+        {/* Tip */}
+        <div style={S.group}>
+          <div style={S.groupLabel}>tip</div>
+          <div style={S.chipGrid}>
+            <button style={{ ...S.chip, ...(tipPct === null ? S.chipActive : {}) }} onClick={() => { setTipPct(null); setTipCustom(""); }}>no tip</button>
+            {TIP_PRESETS.map(p => (
+              <button key={p} style={{ ...S.chip, ...(tipPct === p ? S.chipActive : {}) }} onClick={() => { setTipPct(p); setTipCustom(""); }}>
+                {(p * 100).toFixed(0)}%
+              </button>
+            ))}
+            <button style={{ ...S.chip, ...(tipPct === "custom" ? S.chipActive : {}) }} onClick={() => setTipPct("custom")}>other</button>
+          </div>
+          {tipPct === "custom" && (
+            <div style={{ ...S.amtRow, marginTop: 8 }}>
+              <span style={{ ...S.currency, fontSize: 18 }}>$</span>
+              <input style={{ ...S.amtInput, fontSize: 26 }} type="number" inputMode="decimal" placeholder="0"
+                value={tipCustom} onChange={e => setTipCustom(e.target.value)} autoFocus />
+            </div>
+          )}
+          {tipAmount > 0 && <div style={{ fontSize: 12, color: "#777", marginTop: 2 }}>+{fmt(tipAmount)} tip</div>}
+        </div>
+
+        {/* Per person final */}
+        <div style={S.group}>
+          <div style={{ ...S.groupLabel, display: "flex", justifyContent: "space-between" }}>
+            <span>per person</span>
+            {tipAmount > 0 && <span style={{ color: "#777" }}>incl. tip</span>}
+          </div>
+          {present.map(id => {
+            const amt = finalAmounts[id] || 0;
+            return (
+              <div key={id} style={S.splitRow}>
+                <div style={S.splitName}>{getName(id)}</div>
+                <div style={{ fontSize: 15, fontWeight: 600, color: amt > 0.005 ? "#f0ede6" : "#555" }}>
+                  {amt > 0.005 ? fmt(amt) : "—"}
+                </div>
+              </div>
+            );
+          })}
+          <div style={{ ...S.splitRow, borderBottom: "none" }}>
+            <div style={{ fontSize: 11, color: "#777", letterSpacing: "0.1em" }}>TOTAL</div>
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#f0ede6" }}>{fmt(grandTotal)}</div>
+          </div>
+        </div>
+
+        {/* Who pays */}
+        <div style={S.group}>
+          <div style={S.groupLabel}>who's paying?</div>
+          {scores.map((s, i) => {
+            const isTop = i === 0;
+            const netAfter = present.filter(o => o !== s.id).reduce((sum, o) => sum + (net[s.id]?.[o] || 0), 0) - (grandTotal - (finalAmounts[s.id] || 0));
+            return (
+              <button key={s.id}
+                style={{ ...S.suggRow, ...(payer === s.id ? S.suggRowTop : {}), cursor: "pointer", width: "100%", textAlign: "left" }}
+                onClick={() => setPayer(s.id)}>
+                <div>
+                  <div style={{ ...S.rowName, ...(payer === s.id ? { color: "#f0ede6" } : {}) }}>
+                    {getName(s.id)}{isTop && payer !== s.id ? " ← suggested" : ""}
+                  </div>
+                  <div style={{ fontSize: 11, color: "#777", marginTop: 2 }}>
+                    their share: {fmt(finalAmounts[s.id] || 0)}
+                    {" · "}after: <span style={{ color: netAfter > 0.005 ? "#ff6b6b" : netAfter < -0.005 ? "#4ade80" : "#777" }}>
+                      {netAfter > 0.005 ? `owed ${fmt(netAfter)}` : netAfter < -0.005 ? `owes ${fmt(-netAfter)}` : "square"}
+                    </span>
+                  </div>
+                </div>
+                {payer === s.id && <div style={S.suggBadge}>✓</div>}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ display: "flex", gap: 10, width: "100%", boxSizing: "border-box" }}>
+          <button style={{ ...S.addBtn, background: "transparent", border: "1px solid #252525", color: "#888", flex: "0 0 auto", padding: "14px 20px" }}
+            onClick={() => setStep("assign")}>←</button>
+          <button style={{ ...S.addBtn, flex: 1, minWidth: 0, ...(!payer ? S.addBtnOff : {}) }} disabled={!payer} onClick={doAdd}>
+            log it
+          </button>
+        </div>
+      </div>
+    );
+  }
 }
 
 // ─── Add (direct) ─────────────────────────────────────────────────────────────
@@ -643,8 +939,20 @@ function HistoryView({ me, data, fmt }) {
 // ─── People ───────────────────────────────────────────────────────────────────
 function PeopleView({ me, data, net, fmt, addNewUser, save }) {
   const [newName, setNewName] = useState("");
+  const [editingGroup, setEditingGroup] = useState(null); // group id being edited
   const getName = id => data.users.find(u => u.id === id)?.name || id;
   const txns = minimizeTransactions(data.users.map(u => u.id), net);
+  const groups = data.groups || [];
+
+  const updateGroup = (id, patch) => save({ ...data, groups: groups.map(g => g.id === id ? { ...g, ...patch } : g) });
+  const deleteGroup = id => save({ ...data, groups: groups.filter(g => g.id !== id) });
+  const toggleGroupMember = (groupId, userId) => {
+    const g = groups.find(x => x.id === groupId);
+    if (!g) return;
+    const has = g.members.includes(userId);
+    updateGroup(groupId, { members: has ? g.members.filter(x => x !== userId) : [...g.members, userId] });
+  };
+
   return (
     <div style={S.section}>
       <div style={S.group}>
@@ -654,8 +962,8 @@ function PeopleView({ me, data, net, fmt, addNewUser, save }) {
           return (
             <div key={u.id} style={S.row}>
               <div style={S.rowName}>{u.name}</div>
-              <div style={{ fontSize: 13, color: owesMe > 0.005 ? "#4ade80" : iOwe > 0.005 ? "#ff6b6b" : "#555" }}>
-                {owesMe > 0.005 ? `owes you ${fmt(owesMe)}` : iOwe > 0.005 ? `you owe ${fmt(iOwe)}` : "all square"}
+              <div style={{ fontSize: 13, color: owesMe > 0.005 ? "#4ade80" : iOwe > 0.005 ? "#ff6b6b" : "#777" }}>
+                {owesMe > 0.005 ? `owes you ${fmt(owesMe)}` : iOwe > 0.005 ? `you owe ${fmt(iOwe)}` : "square"}
               </div>
             </div>
           );
@@ -667,6 +975,49 @@ function PeopleView({ me, data, net, fmt, addNewUser, save }) {
           <button style={S.nameBtn} onClick={() => { if (newName.trim()) { addNewUser(newName); setNewName(""); } }}>+</button>
         </div>
       </div>
+
+      {/* Groups */}
+      {groups.length > 0 && (
+        <div style={S.group}>
+          <div style={S.groupLabel}>groups</div>
+          {groups.map(g => (
+            <div key={g.id} style={S.assignBlock}>
+              {editingGroup === g.id ? (
+                <>
+                  <div style={S.assignHeader}>
+                    <input style={{ ...S.nameInput, flex: 1, fontSize: 13, padding: "8px 12px" }}
+                      value={g.name} onChange={e => updateGroup(g.id, { name: e.target.value })}
+                      placeholder="group name" />
+                    <button style={{ ...S.removeBtn, marginLeft: 8 }} onClick={() => setEditingGroup(null)}>✓</button>
+                  </div>
+                  <div style={S.chipGrid}>
+                    {data.users.map(u => (
+                      <button key={u.id}
+                        style={{ ...S.chip, ...(g.members.includes(u.id) ? S.chipActive : {}), padding: "7px 12px", fontSize: 12 }}
+                        onClick={() => toggleGroupMember(g.id, u.id)}>
+                        {u.name}
+                      </button>
+                    ))}
+                  </div>
+                  <button style={{ fontSize: 11, color: "#ff6b6b", background: "transparent", border: "none", cursor: "pointer", fontFamily: "inherit", textAlign: "left", letterSpacing: "0.05em" }}
+                    onClick={() => { deleteGroup(g.id); setEditingGroup(null); }}>
+                    delete group
+                  </button>
+                </>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div>
+                    <div style={{ fontSize: 14, color: "#f0ede6", fontWeight: 600 }}>{g.name}</div>
+                    <div style={{ fontSize: 11, color: "#777", marginTop: 3 }}>{g.members.map(id => getName(id)).join(", ")}</div>
+                  </div>
+                  <button style={{ ...S.settleBtn, fontSize: 11 }} onClick={() => setEditingGroup(g.id)}>edit</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       {txns.length > 0 && (
         <div style={S.group}>
           <div style={S.groupLabel}>to clear everything</div>
@@ -701,11 +1052,11 @@ function Modal({ title, onClose, onConfirm, children }) {
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 const S = {
-  screen: { minHeight: "100vh", background: "#0c0c0c", color: "#f0ede6", fontFamily: "'DM Mono','Courier New',monospace", display: "flex", flexDirection: "column", width: "100%", boxSizing: "border-box", position: "relative", overflowX: "hidden" },
-  onboard: { padding: "80px 28px 40px", display: "flex", flexDirection: "column", gap: 24 },
+  screen: { minHeight: "100vh", minHeight: "100dvh", background: "#0c0c0c", color: "#f0ede6", fontFamily: "'DM Mono','Courier New',monospace", display: "flex", flexDirection: "column", width: "100%", boxSizing: "border-box", position: "relative", overflowX: "hidden" },
+  onboard: { padding: "calc(60px + env(safe-area-inset-top)) 28px 40px", display: "flex", flexDirection: "column", gap: 24 },
   logo: { fontSize: 34, fontWeight: 700, letterSpacing: "-2px", color: "#f0ede6" },
   tagline: { fontSize: 14, color: "#888", letterSpacing: "0.06em" },
-  header: { padding: "18px 22px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid #181818" },
+  header: { padding: "calc(18px + env(safe-area-inset-top)) 22px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid #181818", background: "#0c0c0c" },
   meBtn: { background: "#181818", border: "1px solid #2a2a2a", color: "#999", borderRadius: 20, padding: "6px 14px", fontSize: 12, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.05em" },
   content: { flex: 1, overflowY: "auto", overflowX: "hidden", paddingBottom: 90 },
   section: { padding: "20px 22px", display: "flex", flexDirection: "column", gap: 22, boxSizing: "border-box", width: "100%" },
@@ -753,7 +1104,7 @@ const S = {
   emptyIcon: { fontSize: 28 },
   emptyText: { fontSize: 14, textAlign: "center", lineHeight: 1.6 },
   emptyBtn: { background: "transparent", border: "1px solid #2a2a2a", color: "#999", borderRadius: 8, padding: "10px 20px", fontSize: 13, cursor: "pointer", fontFamily: "inherit", marginTop: 8, letterSpacing: "0.08em" },
-  nav: { position: "fixed", bottom: 0, left: 0, right: 0, background: "#0c0c0c", borderTop: "1px solid #181818", display: "flex", padding: "8px 0 18px", zIndex: 50 },
+  nav: { position: "fixed", bottom: 0, left: 0, right: 0, background: "#0c0c0c", borderTop: "1px solid #181818", display: "flex", padding: "8px 0", paddingBottom: "calc(14px + env(safe-area-inset-bottom))", zIndex: 50 },
   navBtn: { flex: 1, background: "transparent", border: "none", color: "#666", cursor: "pointer", fontFamily: "inherit", display: "flex", flexDirection: "column", alignItems: "center", gap: 3, padding: "6px 0" },
   navActive: { color: "#f0ede6" },
   navIcon: { fontSize: 18 },
@@ -776,7 +1127,6 @@ const S = {
   assignBlock: { background: "#181818", borderRadius: 10, padding: "13px 15px", display: "flex", flexDirection: "column", gap: 10 },
   assignHeader: { display: "flex", justifyContent: "space-between", alignItems: "center" },
 };
-
     ReactDOM.createRoot(document.getElementById('root')).render(<App />);
   </script>
 </body>
