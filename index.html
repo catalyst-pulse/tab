@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="tab." />
+  <meta name="theme-color" content="#0c0c0c" />
+  <title>tab.</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body, #root { height: 100%; background: #0c0c0c; }
+    body { overscroll-behavior: none; }
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+
+const STORAGE_KEY = "tab-v2-data"; // keep same key so data persists from v2
+
+const defaultData = { users: [], expenses: [], groups: [] };
+
+// ─── Finance engine ───────────────────────────────────────────────────────────
+function getPairwiseNet(users, expenses) {
+  const net = {};
+  users.forEach(u => { net[u.id] = {}; users.forEach(v => { if (u.id !== v.id) net[u.id][v.id] = 0; }); });
+  expenses.forEach(({ paidBy, splits }) => {
+    splits.forEach(({ userId, amount }) => {
+      if (userId === paidBy) return;
+      if (net[userId]?.[paidBy] !== undefined) { net[userId][paidBy] += amount; net[paidBy][userId] -= amount; }
+    });
+  });
+  return net;
+}
+
+function suggestPayer(presentIds, net) {
+  return presentIds.map(id => {
+    const owes = presentIds.filter(o => o !== id).reduce((s, o) => s + Math.max(0, net[id]?.[o] || 0), 0);
+    const owed = presentIds.filter(o => o !== id).reduce((s, o) => s + Math.max(0, net[o]?.[id] || 0), 0);
+    return { id, score: owes - owed };
+  }).sort((a, b) => b.score - a.score);
+}
+
+function minimizeTransactions(userIds, net) {
+  const bal = {};
+  userIds.forEach(id => { bal[id] = userIds.filter(o => o !== id).reduce((s, o) => s + (net[id]?.[o] || 0), 0); });
+  const creditors = [], debtors = [];
+  Object.entries(bal).forEach(([id, v]) => {
+    if (v < -0.005) creditors.push({ id, amount: -v });
+    else if (v > 0.005) debtors.push({ id, amount: v });
+  });
+  creditors.sort((a, b) => b.amount - a.amount);
+  debtors.sort((a, b) => b.amount - a.amount);
+  const txns = []; let i = 0, j = 0;
+  while (i < creditors.length && j < debtors.length) {
+    const c = creditors[i], d = debtors[j], amt = Math.min(c.amount, d.amount);
+    txns.push({ from: d.id, to: c.id, amount: amt });
+    c.amount -= amt; d.amount -= amt;
+    if (c.amount < 0.005) i++; if (d.amount < 0.005) j++;
+  }
+  return txns;
+}
+
+const fmt = n => new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(n);
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+function App() {
+  const [data, setData] = useState(defaultData);
+  const [me, setMe] = useState(null);
+  const [view, setView] = useState("home");
+  const [flash, setFlash] = useState(null);
+  const [loaded, setLoaded] = useState(false);
+  const [nameInput, setNameInput] = useState("");
+
+  useEffect(() => {
+    (async () => {
+      try { const r = localStorage.getItem(STORAGE_KEY); if (r) setData(JSON.parse(r)); } catch (_) {}
+      setLoaded(true);
+    })();
+  }, []);
+
+  useEffect(() => { const s = sessionStorage.getItem("tab-me-v2"); if (s) setMe(s); }, []);
+
+  const save = useCallback(async nd => {
+    setData(nd);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(nd)); } catch (_) {}
+  }, []);
+
+  const showFlash = msg => { setFlash(msg); setTimeout(() => setFlash(null), 2200); };
+
+  const joinAs = (id, name) => {
+    let nd = { ...data };
+    if (!nd.users.find(u => u.id === id)) {
+      const u = { id: id || uid(), name: name.trim() };
+      nd = { ...nd, users: [...nd.users, u] }; save(nd); id = u.id;
+    }
+    setMe(id); sessionStorage.setItem("tab-me-v2", id);
+  };
+
+  const addNewUser = name => {
+    const trimmed = name.trim(); if (!trimmed) return null;
+    const u = { id: uid(), name: trimmed };
+    save({ ...data, users: [...data.users, u] });
+    return u;
+  };
+
+  const addExpense = exp => { save({ ...data, expenses: [exp, ...data.expenses] }); showFlash("added ✓"); setView("home"); };
+
+  if (!loaded) return <div style={S.screen} />;
+  const myUser = data.users.find(u => u.id === me);
+  const net = getPairwiseNet(data.users, data.expenses);
+
+  if (!me || !myUser) return (
+    <div style={S.screen}>
+      <div style={S.onboard}>
+        <div style={S.logo}>tab.</div>
+        <div style={S.tagline}>who are you?</div>
+        {data.users.length > 0 && (
+          <div style={S.chipGrid}>{data.users.map(u => <button key={u.id} style={S.chip} onClick={() => joinAs(u.id, u.name)}>{u.name}</button>)}</div>
+        )}
+        <div style={S.nameRow}>
+          <input style={S.nameInput} placeholder="type your name…" value={nameInput} onChange={e => setNameInput(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && nameInput.trim() && joinAs(null, nameInput)} autoFocus />
+          <button style={S.nameBtn} onClick={() => nameInput.trim() && joinAs(null, nameInput)}>→</button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={S.screen}>
+      {flash && <div style={S.flash}>{flash}</div>}
+      <div style={S.header}>
+        <div style={S.logo}>tab.</div>
+        <button style={S.meBtn} onClick={() => { setMe(null); sessionStorage.removeItem("tab-me-v2"); }}>{myUser.name}</button>
+      </div>
+      <div style={S.content}>
+        {view === "home"    && <HomeView    me={me} data={data} net={net} fmt={fmt} setView={setView} save={save} showFlash={showFlash} />}
+        {view === "outing"  && <OutingView  me={me} data={data} net={net} fmt={fmt} addExpense={addExpense} setView={setView} addNewUser={addNewUser} saveGroup={(name, members) => save({ ...data, groups: [...(data.groups||[]), { id: uid(), name, members }] })} />}
+        {view === "add"     && <AddView     me={me} data={data} addExpense={addExpense} setView={setView} addNewUser={addNewUser} fmt={fmt} />}
+        {view === "history" && <HistoryView me={me} data={data} fmt={fmt} />}
+        {view === "people"  && <PeopleView  me={me} data={data} net={net} fmt={fmt} addNewUser={addNewUser} save={save} />}
+      </div>
+      <div style={S.nav}>
+        {[
+          { id: "home", icon: "⚖", label: "balances" },
+          { id: "outing", icon: "🍽", label: "outing" },
+          { id: "add", icon: "+", label: "add" },
+          { id: "history", icon: "↩", label: "history" },
+          { id: "people", icon: "◎", label: "people" },
+        ].map(({ id, icon, label }) => (
+          <button key={id} style={{ ...S.navBtn, ...(view === id ? S.navActive : {}) }} onClick={() => setView(id)}>
+            <span style={S.navIcon}>{icon}</span>
+            <span style={S.navLabel}>{label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ─── Home ─────────────────────────────────────────────────────────────────────
+function HomeView({ me, data, net, fmt, setView, save, showFlash }) {
+  const [settling, setSettling] = useState(null);
+  const getName = id => data.users.find(u => u.id === id)?.name || id;
+  const myNet = net[me] || {};
+  const owes   = Object.entries(myNet).filter(([, v]) => v > 0.005);
+  const isOwed = Object.entries(myNet).filter(([, v]) => v < -0.005);
+  const totalOwed = owes.reduce((s, [, v]) => s + v, 0);
+  const totalCredit = isOwed.reduce((s, [, v]) => s + (-v), 0);
+  const netAmt = totalCredit - totalOwed;
+
+  const doSettle = (fromId, toId, amount) => {
+    const s = { id: uid(), paidBy: toId, total: amount, splits: [{ userId: fromId, amount }], date: new Date().toISOString(), isSettlement: true };
+    save({ ...data, expenses: [s, ...data.expenses] });
+    setSettling(null); showFlash("settled ✓");
+  };
+
+  return (
+    <div style={S.section}>
+      <div style={S.summaryCard}>
+        <div style={S.summaryLabel}>your balance</div>
+        <div style={{ ...S.summaryAmt, color: netAmt >= 0 ? "#4ade80" : "#ff6b6b" }}>{netAmt >= 0 ? "+" : ""}{fmt(netAmt)}</div>
+        {owes.length > 0   && <div style={S.summarySub}>you owe {fmt(totalOwed)}</div>}
+        {isOwed.length > 0 && <div style={S.summarySub}>owed to you {fmt(totalCredit)}</div>}
+      </div>
+      {owes.length === 0 && isOwed.length === 0 && (
+        <div style={S.empty}><div style={S.emptyIcon}>☕</div><div style={S.emptyText}>all clear.<br/>log your first expense.</div>
+          <button style={S.emptyBtn} onClick={() => setView("add")}>add expense</button></div>
+      )}
+      {owes.length > 0 && (
+        <div style={S.group}>
+          <div style={S.groupLabel}>you owe</div>
+          {owes.sort((a, b) => b[1] - a[1]).map(([toId, amt]) => (
+            <div key={toId} style={S.row}>
+              <div><div style={S.rowName}>{getName(toId)}</div><div style={{ ...S.rowAmt, color: "#ff6b6b" }}>{fmt(amt)}</div></div>
+              <button style={S.settleBtn} onClick={() => setSettling({ fromId: me, toId, amount: amt })}>settle</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {isOwed.length > 0 && (
+        <div style={S.group}>
+          <div style={S.groupLabel}>owed to you</div>
+          {isOwed.sort((a, b) => a[1] - b[1]).map(([fromId, amt]) => (
+            <div key={fromId} style={S.row}>
+              <div><div style={S.rowName}>{getName(fromId)}</div><div style={{ ...S.rowAmt, color: "#4ade80" }}>{fmt(-amt)}</div></div>
+              <button style={S.settleBtn} onClick={() => setSettling({ fromId, toId: me, amount: -amt })}>remind</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {settling && (
+        <Modal title="settle up?" onClose={() => setSettling(null)} onConfirm={() => doSettle(settling.fromId, settling.toId, settling.amount)}>
+          <div style={S.modalBody}>
+            <span style={S.modalName}>{getName(settling.fromId)}</span>
+            <span style={S.modalArrow}> pays </span>
+            <span style={S.modalName}>{getName(settling.toId)}</span>
+            <div style={S.modalAmt}>{fmt(settling.amount)}</div>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// ─── Bill Calculator ──────────────────────────────────────────────────────────
+// Single-step: enter amount → chips appear inline, me pre-selected
+// No separate "assign" step — who's on each item is decided as you go
+function BillCalculator({ present, me, getName, fmt, onDone, onBack }) {
+  // items: [{ id, amount, who: [userId, ...] }]
+  // who defaults to [me] on add
+  const [items, setItems] = useState([]);
+  const [curAmt, setCurAmt] = useState("");
+  const inputRef = useRef(null);
+
+  const addItem = () => {
+    const amt = parseFloat(curAmt);
+    if (!amt) return;
+    setItems(i => [...i, { id: uid(), amount: amt, who: [] }]);
+    setCurAmt("");
+    setTimeout(() => inputRef.current?.focus(), 50);
+  };
+
+  const removeItem = id => setItems(i => i.filter(x => x.id !== id));
+
+  const toggleWho = (itemId, userId) => {
+    setItems(items => items.map(item => {
+      if (item.id !== itemId) return item;
+      const has = item.who.includes(userId);
+      return { ...item, who: has ? item.who.filter(x => x !== userId) : [...item.who, userId] };
+    }));
+  };
+
+  const billTotal = items.reduce((s, i) => s + i.amount, 0);
+  const allAssigned = items.length > 0 && items.every(item => item.who.length > 0);
+
+  // Derive per-person totals from inline assignments
+  const totals = {};
+  present.forEach(id => totals[id] = 0);
+  items.forEach(item => {
+    const share = item.amount / item.who.length;
+    item.who.forEach(id => { totals[id] = (totals[id] || 0) + share; });
+  });
+
+  const canProceed = items.length > 0;
+
+  return (
+    <div style={S.section}>
+      {/* Input row */}
+      <div style={S.amountCard}>
+        <div style={S.groupLabel}>add item</div>
+        <div style={S.amtRow}>
+          <span style={S.currency}>$</span>
+          <input ref={inputRef} style={S.amtInput} type="number" inputMode="decimal" placeholder="0"
+            value={curAmt} onChange={e => setCurAmt(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && curAmt && addItem()} autoFocus />
+        </div>
+        <button style={{ ...S.addBtn, width: "100%", marginTop: 16, ...(!curAmt ? S.addBtnOff : {}) }}
+          onClick={addItem} disabled={!curAmt}>
+          + add item
+        </button>
+      </div>
+
+      {/* Items with inline chips */}
+      {items.length > 0 && (
+        <div style={S.group}>
+          <div style={{ ...S.groupLabel, display: "flex", justifyContent: "space-between" }}>
+            <span>who had what?</span>
+            <span style={{ color: "#555" }}>{fmt(billTotal)}</span>
+          </div>
+          {items.map(item => (
+            <div key={item.id} style={S.assignBlock}>
+              <div style={S.assignHeader}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: "#f0ede6" }}>
+                  {fmt(item.amount)}
+                  {item.who.length > 1 && (
+                    <span style={{ fontSize: 11, fontWeight: 400, color: "#666", marginLeft: 8 }}>
+                      ÷ {item.who.length} = {fmt(item.amount / item.who.length)} each
+                    </span>
+                  )}
+                  {item.who.length === 0 && (
+                    <span style={{ fontSize: 11, fontWeight: 400, color: "#ff6b6b", marginLeft: 8 }}>
+                      unassigned
+                    </span>
+                  )}
+                </div>
+                <button style={S.removeBtn} onClick={() => removeItem(item.id)}>✕</button>
+              </div>
+              <div style={S.chipGrid}>
+                {present.map(id => (
+                  <button key={id}
+                    style={{ ...S.chip, ...(item.who.includes(id) ? S.chipActive : {}), padding: "7px 12px", fontSize: 12 }}
+                    onClick={() => toggleWho(item.id, id)}>
+                    {getName(id)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+          {/* Running totals */}
+          <div style={{ borderTop: "1px solid #1e1e1e", marginTop: 4, paddingTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+            {present.map(id => totals[id] > 0 && (
+              <div key={id} style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                <span style={{ color: "#888" }}>{getName(id)}</span>
+                <span style={{ color: "#f0ede6", fontWeight: 600 }}>{fmt(totals[id])}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 10, width: "100%", boxSizing: "border-box" }}>
+        <button style={{ ...S.addBtn, background: "transparent", border: "1px solid #252525", color: "#888", flex: "0 0 auto", padding: "14px 20px" }}
+          onClick={onBack}>←</button>
+        <button style={{ ...S.addBtn, flex: 1, minWidth: 0, ...(!allAssigned ? S.addBtnOff : {}) }}
+          disabled={!allAssigned}
+          onClick={() => onDone(totals, billTotal)}>
+          done →
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Outing ───────────────────────────────────────────────────────────────────
+function OutingView({ me, data, net, fmt, addExpense, setView, addNewUser, saveGroup }) {
+  const [present, setPresent] = useState([me]);
+  const [step, setStep] = useState("who"); // who | bill | pay
+  const [payer, setPayer] = useState(null);
+  const [personTotals, setPersonTotals] = useState(null);
+  const [billTotal, setBillTotal] = useState(0);
+  const [savingGroup, setSavingGroup] = useState(false);
+  const [groupName, setGroupName] = useState("");
+
+  const getName = id => data.users.find(u => u.id === id)?.name || id;
+  const toggle  = id => setPresent(p => p.includes(id) ? (p.length > 1 ? p.filter(x => x !== id) : p) : [...p, id]);
+  const scores  = suggestPayer(present, net);
+
+  const handleBillDone = (totals, total) => {
+    setPersonTotals(totals);
+    setBillTotal(total);
+    setPayer(scores[0]?.id || null);
+    setStep("pay");
+  };
+
+  const doAdd = () => {
+    if (!payer || !personTotals) return;
+    const splits = Object.entries(personTotals)
+      .filter(([id]) => id !== payer)
+      .map(([userId, amount]) => ({ userId, amount }));
+    addExpense({ id: uid(), paidBy: payer, total: billTotal, splits, date: new Date().toISOString() });
+    setStep("who"); setPersonTotals(null);
+  };
+
+  const groups = data.groups || [];
+  const matchedGroup = groups.find(g => g.members.length === present.length && g.members.every(id => present.includes(id)));
+
+  if (step === "who") return (
+    <div style={S.section}>
+      {/* Premade groups */}
+      {groups.length > 0 && (
+        <div style={S.group}>
+          <div style={S.groupLabel}>groups</div>
+          <div style={S.chipGrid}>
+            {groups.map(g => {
+              const active = g.members.length === present.length && g.members.every(id => present.includes(id));
+              return (
+                <button key={g.id}
+                  style={{ ...S.chip, ...(active ? S.chipActive : {}) }}
+                  onClick={() => setPresent(g.members)}>
+                  {g.name}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Who's at the table */}
+      <div style={S.group}>
+        <div style={S.groupLabel}>who's at the table?</div>
+        <div style={S.chipGrid}>
+          {data.users.map(u => (
+            <button key={u.id} style={{ ...S.chip, ...(present.includes(u.id) ? S.chipActive : {}) }} onClick={() => toggle(u.id)}>
+              {u.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Save as group */}
+      {present.length > 1 && !matchedGroup && (
+        savingGroup ? (
+          <div style={S.nameRow}>
+            <input style={S.nameInput} placeholder="group name…" value={groupName}
+              onChange={e => setGroupName(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && groupName.trim()) { saveGroup(groupName.trim(), present); setGroupName(""); setSavingGroup(false); } }}
+              autoFocus />
+            <button style={S.nameBtn} onClick={() => { if (groupName.trim()) { saveGroup(groupName.trim(), present); setGroupName(""); setSavingGroup(false); } }}>→</button>
+          </div>
+        ) : (
+          <button style={{ ...S.addBtn, width: "100%", background: "transparent", border: "1px solid #252525", color: "#777", fontSize: 12 }}
+            onClick={() => setSavingGroup(true)}>
+            save as group
+          </button>
+        )
+      )}
+
+      <button style={{ ...S.addBtn, width: "100%", ...(present.length < 2 ? S.addBtnOff : {}) }}
+        disabled={present.length < 2} onClick={() => setStep("bill")}>
+        build the bill →
+      </button>
+    </div>
+  );
+
+  if (step === "bill") return (
+    <BillCalculator
+      present={present}
+      me={me}
+      getName={getName}
+      fmt={fmt}
+      onDone={handleBillDone}
+      onBack={() => setStep("who")}
+    />
+  );
+
+  if (step === "pay") return (
+    <div style={S.section}>
+      <div style={S.group}>
+        <div style={S.groupLabel}>per person</div>
+        {present.map(id => (
+          <div key={id} style={S.splitRow}>
+            <div style={S.splitName}>{getName(id)}</div>
+            <div style={{ fontSize: 15, fontWeight: 600, color: (personTotals[id] || 0) > 0 ? "#f0ede6" : "#555" }}>
+              {(personTotals[id] || 0) > 0 ? fmt(personTotals[id]) : "—"}
+            </div>
+          </div>
+        ))}
+        <div style={{ ...S.splitRow, borderBottom: "none" }}>
+          <div style={{ fontSize: 11, color: "#444", letterSpacing: "0.1em" }}>TOTAL</div>
+          <div style={{ fontSize: 15, fontWeight: 700, color: "#f0ede6" }}>{fmt(billTotal)}</div>
+        </div>
+      </div>
+
+      <div style={S.group}>
+        <div style={S.groupLabel}>who's paying? <span style={{ color: "#555", fontSize: 10, letterSpacing: 0, textTransform: "none" }}>(suggested based on history)</span></div>
+        {scores.map((s, i) => {
+          const isTop = i === 0;
+          const netAfter = present.filter(o => o !== s.id).reduce((sum, o) => sum + (net[s.id]?.[o] || 0), 0) - (billTotal - (personTotals[s.id] || 0));
+          return (
+            <button key={s.id}
+              style={{ ...S.suggRow, ...(payer === s.id ? S.suggRowTop : {}), cursor: "pointer", width: "100%", textAlign: "left" }}
+              onClick={() => setPayer(s.id)}>
+              <div>
+                <div style={{ ...S.rowName, ...(payer === s.id ? { color: "#f0ede6" } : {}) }}>
+                  {getName(s.id)}{isTop && payer !== s.id ? " ← suggested" : ""}
+                </div>
+                <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>
+                  their share: {fmt(personTotals[s.id] || 0)}
+                  {" · "}after: <span style={{ color: netAfter > 0.005 ? "#ff6b6b" : netAfter < -0.005 ? "#4ade80" : "#666" }}>
+                    {netAfter > 0.005 ? `owed ${fmt(netAfter)}` : netAfter < -0.005 ? `owes ${fmt(-netAfter)}` : "square"}
+                  </span>
+                </div>
+              </div>
+              {payer === s.id && <div style={S.suggBadge}>✓</div>}
+            </button>
+          );
+        })}
+      </div>
+
+      <div style={{ display: "flex", gap: 10, width: "100%", boxSizing: "border-box" }}>
+        <button style={{ ...S.addBtn, background: "transparent", border: "1px solid #252525", color: "#888", flex: "0 0 auto", padding: "14px 20px" }}
+          onClick={() => setStep("bill")}>←</button>
+        <button style={{ ...S.addBtn, flex: 1, minWidth: 0, ...(!payer ? S.addBtnOff : {}) }} disabled={!payer} onClick={doAdd}>
+          log it
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Add (direct) ─────────────────────────────────────────────────────────────
+function AddView({ me, data, addExpense, setView, addNewUser, fmt }) {
+  const [amount, setAmount]   = useState("");
+  const [payer, setPayer]     = useState(me);
+  const [present, setPresent] = useState([me]);
+  const [splits, setSplits]   = useState({});
+  const [splitMode, setSplitMode] = useState("custom");
+  const [newName, setNewName] = useState("");
+  const getName = id => data.users.find(u => u.id === id)?.name || id;
+  const total = parseFloat(amount) || 0;
+
+  const initEqual = (ids, tot) => { const s = {}; ids.forEach(id => s[id] = (tot / ids.length).toFixed(2)); return s; };
+
+  useEffect(() => { if (splitMode === "equal" && total > 0) setSplits(initEqual(present, total)); }, [total, present, splitMode]);
+
+  const toggle = id => {
+    const next = present.includes(id) ? present.filter(x => x !== id) : [...present, id];
+    setPresent(next);
+    if (splitMode === "equal" && total > 0) setSplits(initEqual(next, total));
+  };
+
+  const assigned = Object.entries(splits).filter(([id]) => id !== payer).reduce((s, [, v]) => s + (parseFloat(v) || 0), 0);
+  const remaining = total - assigned;
+  const balanced = Math.abs(remaining) < 0.05;
+
+  const addPerson = () => {
+    if (!newName.trim()) return;
+    const u = addNewUser(newName);
+    if (u) { setPresent(p => [...p, u.id]); setNewName(""); }
+  };
+
+  const doAdd = () => {
+    if (!total || !payer || !balanced) return;
+    addExpense({ id: uid(), paidBy: payer, total, splits: present.map(id => ({ userId: id, amount: id === payer ? 0 : parseFloat(splits[id]) || 0 })), date: new Date().toISOString() });
+  };
+
+  return (
+    <div style={S.section}>
+      <div style={S.amountCard}>
+        <div style={S.groupLabel}>amount</div>
+        <div style={S.amtRow}>
+          <span style={S.currency}>$</span>
+          <input style={S.amtInput} type="number" inputMode="decimal" placeholder="0" value={amount} onChange={e => setAmount(e.target.value)} autoFocus />
+        </div>
+      </div>
+      <div style={S.group}>
+        <div style={S.groupLabel}>who was there?</div>
+        <div style={S.chipGrid}>
+          {data.users.map(u => <button key={u.id} style={{ ...S.chip, ...(present.includes(u.id) ? S.chipActive : {}) }} onClick={() => toggle(u.id)}>{u.name}</button>)}
+        </div>
+        <div style={S.nameRow}>
+          <input style={{ ...S.nameInput, fontSize: 13, padding: "10px 14px" }} placeholder="add someone new…" value={newName}
+            onChange={e => setNewName(e.target.value)} onKeyDown={e => e.key === "Enter" && addPerson()} />
+          <button style={S.nameBtn} onClick={addPerson}>+</button>
+        </div>
+      </div>
+      <div style={S.group}>
+        <div style={S.groupLabel}>who paid?</div>
+        <div style={S.chipGrid}>{present.map(id => <button key={id} style={{ ...S.chip, ...(payer === id ? S.chipActive : {}) }} onClick={() => setPayer(id)}>{getName(id)}</button>)}</div>
+      </div>
+      {present.length > 1 && total > 0 && (
+        <div style={S.group}>
+          <div style={{ ...S.groupLabel, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>each person owes</span>
+            <div style={{ display: "flex", gap: 8 }}>
+              {["equal", "custom"].map(m => <button key={m} style={{ ...S.modeBtn, ...(splitMode === m ? S.modeBtnActive : {}) }} onClick={() => { setSplitMode(m); if (m === "equal") setSplits(initEqual(present, total)); }}>{m}</button>)}
+            </div>
+          </div>
+          {present.filter(id => id !== payer).map(id => (
+            <div key={id} style={S.splitRow}>
+              <div style={S.splitName}>{getName(id)}</div>
+              <div style={S.splitRight}>
+                <span style={S.splitCurr}>$</span>
+                <input style={S.splitInput} type="number" inputMode="decimal" value={splits[id] || ""} readOnly={splitMode === "equal"}
+                  onChange={e => setSplits(s => ({ ...s, [id]: e.target.value }))} />
+              </div>
+            </div>
+          ))}
+          <div style={{ ...S.splitRow, borderBottom: "none", marginTop: 4 }}>
+            <div style={{ fontSize: 11, color: balanced ? "#4ade80" : "#ff6b6b" }}>
+              {balanced ? "✓ balanced" : remaining > 0 ? `${fmt(remaining)} unassigned` : `${fmt(-remaining)} over`}
+            </div>
+            <div style={{ fontSize: 13, color: "#555" }}>{fmt(total)} total</div>
+          </div>
+        </div>
+      )}
+      <button style={{ ...S.addBtn, width: "100%", ...(!total || !payer || !balanced ? S.addBtnOff : {}) }} disabled={!total || !payer || !balanced} onClick={doAdd}>add expense</button>
+    </div>
+  );
+}
+
+// ─── History ──────────────────────────────────────────────────────────────────
+function HistoryView({ me, data, fmt }) {
+  const getName = id => data.users.find(u => u.id === id)?.name || id;
+  const myExpenses = data.expenses.filter(e => e.paidBy === me || e.splits.some(s => s.userId === me));
+  if (myExpenses.length === 0) return <div style={S.section}><div style={S.empty}><div style={S.emptyIcon}>↩</div><div style={S.emptyText}>nothing yet</div></div></div>;
+  return (
+    <div style={S.section}>
+      <div style={S.group}>
+        <div style={S.groupLabel}>your history</div>
+        {myExpenses.map(e => {
+          const mySplit = e.splits.find(s => s.userId === me);
+          const iPaid = e.paidBy === me;
+          const others = e.splits.filter(s => s.userId !== me && s.userId !== e.paidBy);
+          return (
+            <div key={e.id} style={S.histRow}>
+              <div style={S.histLeft}>
+                <div style={S.histName}>
+                  {e.isSettlement ? `${getName(e.splits[0]?.userId)} → ${getName(e.paidBy)}`
+                    : iPaid ? `you paid · ${others.map(s => getName(s.userId)).join(", ")}` : `${getName(e.paidBy)} paid`}
+                </div>
+                <div style={S.histDate}>{new Date(e.date).toLocaleDateString("es-MX", { month: "short", day: "numeric" })}</div>
+              </div>
+              <div>
+                {e.isSettlement
+                  ? <span style={{ fontSize: 11, color: "#4ade80", letterSpacing: "0.1em", textTransform: "uppercase" }}>settled</span>
+                  : <span style={{ fontSize: 14, color: iPaid ? "#4ade80" : "#ff6b6b" }}>
+                      {iPaid ? `+${fmt(e.total - (mySplit?.amount || 0))}` : `-${fmt(mySplit?.amount || 0)}`}
+                    </span>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ─── People ───────────────────────────────────────────────────────────────────
+function PeopleView({ me, data, net, fmt, addNewUser, save }) {
+  const [newName, setNewName] = useState("");
+  const getName = id => data.users.find(u => u.id === id)?.name || id;
+  const txns = minimizeTransactions(data.users.map(u => u.id), net);
+  return (
+    <div style={S.section}>
+      <div style={S.group}>
+        <div style={S.groupLabel}>your people</div>
+        {data.users.filter(u => u.id !== me).map(u => {
+          const owesMe = -(net[me]?.[u.id] || 0), iOwe = net[me]?.[u.id] || 0;
+          return (
+            <div key={u.id} style={S.row}>
+              <div style={S.rowName}>{u.name}</div>
+              <div style={{ fontSize: 13, color: owesMe > 0.005 ? "#4ade80" : iOwe > 0.005 ? "#ff6b6b" : "#555" }}>
+                {owesMe > 0.005 ? `owes you ${fmt(owesMe)}` : iOwe > 0.005 ? `you owe ${fmt(iOwe)}` : "all square"}
+              </div>
+            </div>
+          );
+        })}
+        <div style={S.nameRow}>
+          <input style={{ ...S.nameInput, fontSize: 13, padding: "10px 14px" }} placeholder="add a friend…" value={newName}
+            onChange={e => setNewName(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter" && newName.trim()) { addNewUser(newName); setNewName(""); } }} />
+          <button style={S.nameBtn} onClick={() => { if (newName.trim()) { addNewUser(newName); setNewName(""); } }}>+</button>
+        </div>
+      </div>
+      {txns.length > 0 && (
+        <div style={S.group}>
+          <div style={S.groupLabel}>to clear everything</div>
+          {txns.map((t, i) => (
+            <div key={i} style={S.allRow}>
+              <span style={S.allFrom}>{getName(t.from)}</span><span style={S.allArrow}> → </span>
+              <span style={S.allTo}>{getName(t.to)}</span>
+              <span style={{ ...S.rowAmt, color: "#888", marginTop: 0 }}>{fmt(t.amount)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Modal ────────────────────────────────────────────────────────────────────
+function Modal({ title, onClose, onConfirm, children }) {
+  return (
+    <div style={S.overlay} onClick={onClose}>
+      <div style={S.modal} onClick={e => e.stopPropagation()}>
+        <div style={S.modalTitle}>{title}</div>
+        {children}
+        <div style={S.modalActions}>
+          <button style={S.modalCancel} onClick={onClose}>cancel</button>
+          <button style={S.modalConfirm} onClick={onConfirm}>confirm</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
+const S = {
+  screen: { minHeight: "100vh", background: "#0c0c0c", color: "#f0ede6", fontFamily: "'DM Mono','Courier New',monospace", display: "flex", flexDirection: "column", width: "100%", boxSizing: "border-box", position: "relative", overflowX: "hidden" },
+  onboard: { padding: "80px 28px 40px", display: "flex", flexDirection: "column", gap: 24 },
+  logo: { fontSize: 34, fontWeight: 700, letterSpacing: "-2px", color: "#f0ede6" },
+  tagline: { fontSize: 14, color: "#888", letterSpacing: "0.06em" },
+  header: { padding: "18px 22px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid #181818" },
+  meBtn: { background: "#181818", border: "1px solid #2a2a2a", color: "#999", borderRadius: 20, padding: "6px 14px", fontSize: 12, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.05em" },
+  content: { flex: 1, overflowY: "auto", overflowX: "hidden", paddingBottom: 90 },
+  section: { padding: "20px 22px", display: "flex", flexDirection: "column", gap: 22, boxSizing: "border-box", width: "100%" },
+  group: { display: "flex", flexDirection: "column", gap: 8 },
+  groupLabel: { fontSize: 11, letterSpacing: "0.15em", textTransform: "uppercase", color: "#777", marginBottom: 2 },
+  row: { background: "#181818", borderRadius: 10, padding: "14px 16px", display: "flex", alignItems: "center", justifyContent: "space-between" },
+  rowName: { fontSize: 15, color: "#ccc" },
+  rowAmt: { fontSize: 14, marginTop: 2 },
+  settleBtn: { background: "transparent", border: "1px solid #2a2a2a", color: "#999", borderRadius: 6, padding: "6px 12px", fontSize: 12, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.05em" },
+  summaryCard: { background: "#181818", borderRadius: 14, padding: "22px 20px", display: "flex", flexDirection: "column", gap: 4 },
+  summaryLabel: { fontSize: 11, letterSpacing: "0.15em", textTransform: "uppercase", color: "#777" },
+  summaryAmt: { fontSize: 38, fontWeight: 700, letterSpacing: "-2px", lineHeight: 1.1 },
+  summarySub: { fontSize: 13, color: "#888", marginTop: 2 },
+  chipGrid: { display: "flex", flexWrap: "wrap", gap: 8 },
+  chip: { background: "#181818", border: "1px solid #2a2a2a", color: "#999", borderRadius: 8, padding: "10px 16px", fontSize: 14, cursor: "pointer", fontFamily: "inherit" },
+  chipActive: { background: "#f0ede6", color: "#0c0c0c", borderColor: "#f0ede6" },
+  nameRow: { display: "flex", gap: 8, marginTop: 4 },
+  nameInput: { flex: 1, background: "#181818", border: "1px solid #2a2a2a", borderRadius: 8, padding: "13px 16px", color: "#f0ede6", fontSize: 15, fontFamily: "inherit", outline: "none" },
+  nameBtn: { background: "#f0ede6", color: "#0c0c0c", border: "none", borderRadius: 8, padding: "13px 20px", fontSize: 17, cursor: "pointer", fontFamily: "inherit", fontWeight: 700 },
+  amountCard: { background: "#181818", borderRadius: 14, padding: "20px" },
+  amtRow: { display: "flex", alignItems: "center", gap: 4, marginTop: 8 },
+  currency: { fontSize: 30, color: "#777", lineHeight: 1 },
+  amtInput: { flex: 1, background: "transparent", border: "none", borderBottom: "2px solid #2a2a2a", color: "#f0ede6", fontSize: 44, fontFamily: "inherit", fontWeight: 700, outline: "none", letterSpacing: "-1px", padding: "4px 0" },
+  addBtn: { background: "#f0ede6", color: "#0c0c0c", border: "none", borderRadius: 10, padding: "15px", fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.05em", transition: "opacity 0.15s", boxSizing: "border-box" },
+  addBtnOff: { opacity: 0.25, cursor: "not-allowed" },
+  splitRow: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "11px 0", borderBottom: "1px solid #181818" },
+  splitName: { fontSize: 15, color: "#ccc" },
+  splitRight: { display: "flex", alignItems: "center", gap: 4 },
+  splitCurr: { fontSize: 15, color: "#777" },
+  splitInput: { background: "transparent", border: "none", borderBottom: "1px solid #2a2a2a", color: "#f0ede6", fontSize: 17, fontFamily: "inherit", fontWeight: 600, outline: "none", textAlign: "right", width: 90, padding: "2px 0" },
+  modeBtn: { background: "transparent", border: "1px solid #2a2a2a", color: "#888", borderRadius: 5, padding: "3px 10px", fontSize: 11, cursor: "pointer", fontFamily: "inherit", letterSpacing: "0.08em" },
+  modeBtnActive: { borderColor: "#f0ede6", color: "#f0ede6" },
+  suggRow: { background: "#181818", borderRadius: 10, padding: "13px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", opacity: 0.55, border: "1px solid transparent" },
+  suggRowTop: { opacity: 1, borderLeft: "2px solid #f0ede6" },
+  suggBadge: { fontSize: 11, background: "#f0ede6", color: "#0c0c0c", borderRadius: 4, padding: "3px 8px", letterSpacing: "0.1em", fontWeight: 700 },
+  histRow: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "11px 0", borderBottom: "1px solid #181818" },
+  histLeft: { display: "flex", flexDirection: "column", gap: 2 },
+  histName: { fontSize: 14, color: "#ccc" },
+  histDate: { fontSize: 11, color: "#777" },
+  allRow: { display: "flex", alignItems: "center", gap: 6, padding: "9px 0", borderBottom: "1px solid #181818", fontSize: 14 },
+  allFrom: { color: "#ccc", flex: 1 },
+  allArrow: { color: "#777" },
+  allTo: { color: "#ccc", flex: 1 },
+  empty: { display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "60px 0", color: "#777" },
+  emptyIcon: { fontSize: 28 },
+  emptyText: { fontSize: 14, textAlign: "center", lineHeight: 1.6 },
+  emptyBtn: { background: "transparent", border: "1px solid #2a2a2a", color: "#999", borderRadius: 8, padding: "10px 20px", fontSize: 13, cursor: "pointer", fontFamily: "inherit", marginTop: 8, letterSpacing: "0.08em" },
+  nav: { position: "fixed", bottom: 0, left: 0, right: 0, background: "#0c0c0c", borderTop: "1px solid #181818", display: "flex", padding: "8px 0 18px", zIndex: 50 },
+  navBtn: { flex: 1, background: "transparent", border: "none", color: "#666", cursor: "pointer", fontFamily: "inherit", display: "flex", flexDirection: "column", alignItems: "center", gap: 3, padding: "6px 0" },
+  navActive: { color: "#f0ede6" },
+  navIcon: { fontSize: 18 },
+  navLabel: { fontSize: 10, letterSpacing: "0.1em", textTransform: "uppercase" },
+  overlay: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100, padding: 24, boxSizing: "border-box" },
+  modal: { background: "#181818", borderRadius: 16, padding: 26, width: "100%", maxWidth: 320, display: "flex", flexDirection: "column", gap: 18 },
+  modalTitle: { fontSize: 11, letterSpacing: "0.15em", textTransform: "uppercase", color: "#777" },
+  modalBody: { display: "flex", flexDirection: "column", gap: 4 },
+  modalName: { fontSize: 18, color: "#f0ede6", fontWeight: 600 },
+  modalArrow: { fontSize: 12, color: "#777" },
+  modalAmt: { fontSize: 32, fontWeight: 700, color: "#f0ede6", letterSpacing: "-1px", marginTop: 6 },
+  modalActions: { display: "flex", gap: 10 },
+  modalCancel: { flex: 1, background: "transparent", border: "1px solid #2a2a2a", color: "#999", borderRadius: 8, padding: "13px", fontSize: 13, cursor: "pointer", fontFamily: "inherit" },
+  modalConfirm: { flex: 1, background: "#f0ede6", border: "none", color: "#0c0c0c", borderRadius: 8, padding: "13px", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" },
+  flash: { position: "fixed", top: 16, left: "50%", transform: "translateX(-50%)", background: "#181818", border: "1px solid #2a2a2a", color: "#4ade80", borderRadius: 20, padding: "8px 20px", fontSize: 13, zIndex: 200, letterSpacing: "0.05em", whiteSpace: "nowrap", pointerEvents: "none" },
+  billItemRow: { background: "#181818", borderRadius: 8, padding: "13px 15px", display: "flex", alignItems: "center", justifyContent: "space-between" },
+  removeBtn: { background: "transparent", border: "none", color: "#777", fontSize: 14, cursor: "pointer", padding: "4px 8px" },
+  splitCountBtn: { background: "#252525", border: "none", color: "#f0ede6", borderRadius: 6, width: 34, height: 34, fontSize: 18, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "inherit" },
+  splitCountVal: { fontSize: 14, color: "#ccc", minWidth: 80, textAlign: "center" },
+  assignBlock: { background: "#181818", borderRadius: 10, padding: "13px 15px", display: "flex", flexDirection: "column", gap: 10 },
+  assignHeader: { display: "flex", justifyContent: "space-between", alignItems: "center" },
+};
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
